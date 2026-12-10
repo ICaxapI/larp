@@ -1449,6 +1449,9 @@ mod handoff_tests {
     }
 }
 
+#[cfg(test)]
+mod retirement_test;
+
 /// Everything the presenting side has, under one lock: the thread that
 /// presents the title's frames and [`pacer`] take turns.
 struct Presenting {
@@ -1628,6 +1631,14 @@ impl Presenting {
     /// list of ours, with the planes over it, then presented.
     fn show(&mut self, host: &Host, shown: Shown, pictures: Arc<Pictures>) {
         let started = Instant::now();
+        if self.submit_show(host, shown, pictures) {
+            self.last_show = Some(started);
+            self.present();
+        }
+    }
+
+    /// Submit the display copy and keep its source until that copy's fence passes.
+    fn submit_show(&mut self, host: &Host, shown: Shown, pictures: Arc<Pictures>) -> bool {
         let source = match shown {
             Shown::Kept => &pictures.kept,
             Shown::Generated(i) => &pictures.generated[i],
@@ -1637,7 +1648,7 @@ impl Presenting {
             let index = self.swap_chain.GetCurrentBackBufferIndex();
             self.swap_chain.GetBuffer::<ID3D12Resource>(index)
         };
-        let Ok(back) = back else { return };
+        let Ok(back) = back else { return false };
         let (size, format) = self.window;
         // Copied where it has the window's size, drawn stretched where not.
         let whole = [pictures.made_for.0, pictures.made_for.1] == size
@@ -1684,9 +1695,8 @@ impl Presenting {
         }
         if ran {
             self.retire(Box::new(pictures));
-            self.last_show = Some(started);
-            self.present();
         }
+        ran
     }
 
     fn present(&self) {

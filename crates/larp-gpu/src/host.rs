@@ -10839,6 +10839,11 @@ impl Host {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn graphics_queue_for_test(&self) -> &ID3D12CommandQueue {
+        &self.queues[crate::queues::GRAPHICS]
+    }
+
     /// Sends `list`, a closed list of ours (the present's copy), as a
     /// flight ([`late`]): not waited for, settled with the
     /// others. `textures` are the title textures the copy or plane draws

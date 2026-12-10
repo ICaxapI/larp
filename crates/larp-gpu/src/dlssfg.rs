@@ -92,7 +92,7 @@ use windows::Win32::Graphics::Direct3D12::{
     ID3D12GraphicsCommandList, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
-use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
+use windows::Win32::Graphics::Dxgi::{DXGI_PRESENT, IDXGISwapChain3};
 use windows::core::Interface;
 
 use crate::dlss::{Map, Params, init_result_text, result_text, succeeded};
@@ -1452,6 +1452,34 @@ mod handoff_tests {
 #[cfg(test)]
 mod retirement_test;
 
+#[cfg(test)]
+mod display_lock_tests {
+    use super::*;
+
+    #[test]
+    fn producer_can_queue_during_present_but_cannot_replace_the_back_buffer() {
+        let producer = Mutex::new(0);
+        submit_then_present(held(&producer), |queued| {
+            assert!(producer.try_lock().is_err());
+            assert!(SHOWING.try_lock().is_err());
+            *queued += 1;
+            Some(17)
+        }, |buffer| {
+            assert_eq!(buffer, 17);
+            assert!(SHOWING.try_lock().is_err());
+            *producer.try_lock().expect("next title frame can queue") += 1;
+        });
+        assert_eq!(*held(&producer), 2);
+    }
+
+    #[test]
+    fn failed_copy_skips_present_and_releases_the_guards() {
+        let producer = Mutex::new(());
+        submit_then_present(held(&producer), |_| None::<()>, |_| panic!("present without a copy"));
+        submit_then_present(held(&producer), |_| Some(()), |_| ());
+    }
+}
+
 /// Everything the presenting side has, under one lock: the thread that
 /// presents the title's frames and [`pacer`] take turns.
 struct Presenting {
@@ -1498,6 +1526,40 @@ unsafe impl Send for NgxFeature {}
 unsafe impl Sync for NgxFeature {}
 
 static PRESENTING: Mutex<Option<Presenting>> = Mutex::new(None);
+
+// A paced display copy and its DXGI Present own the same back buffer. Always
+// acquire this after PRESENTING and release it before reacquiring PRESENTING.
+static SHOWING: Mutex<()> = Mutex::new(());
+
+/// Keep back-buffer ownership across Present, while the producer can already
+/// prepare the next batch. On copy failure there is nothing to present.
+fn submit_then_present<T, C>(
+    mut queue: MutexGuard<'_, T>,
+    submit: impl FnOnce(&mut T) -> Option<C>,
+    present: impl FnOnce(C),
+) {
+    let _showing = held(&SHOWING);
+    let chain = submit(&mut queue);
+    drop(queue);
+    if let Some(chain) = chain {
+        present(chain);
+    }
+}
+
+fn present_on(chain: &IDXGISwapChain3, interval: u32, flags: DXGI_PRESENT) {
+    let _zone = larp_tracy::zone!("frame generation: swap chain Present");
+    // SAFETY: the display copy targeted this chain's current buffer, and
+    // nobody else can change that buffer until this call returns.
+    crate::host::presented(unsafe { chain.Present(interval, flags) });
+    PRESENTED.fetch_add(1, Relaxed);
+}
+
+fn show_paced(queue: MutexGuard<'_, Option<Presenting>>, host: &Host, shown: Shown, pictures: Arc<Pictures>) {
+    submit_then_present(queue, |state| {
+        let p = state.as_mut()?;
+        p.submit_show(host, shown, pictures).then(|| p.swap_chain.clone())
+    }, |chain| present_on(&chain, 1, DXGI_PRESENT(0)));
+}
 
 /// Told when [`Presenting::waiting`] gains a picture.
 static WAITING: Condvar = Condvar::new();
@@ -1630,15 +1692,14 @@ impl Presenting {
     /// Shows one of our pictures: put into the swap chain's buffer on a
     /// list of ours, with the planes over it, then presented.
     fn show(&mut self, host: &Host, shown: Shown, pictures: Arc<Pictures>) {
-        let started = Instant::now();
         if self.submit_show(host, shown, pictures) {
-            self.last_show = Some(started);
-            self.present();
+            present_on(&self.swap_chain, 0, crate::host::present_flags());
         }
     }
 
     /// Submit the display copy and keep its source until that copy's fence passes.
     fn submit_show(&mut self, host: &Host, shown: Shown, pictures: Arc<Pictures>) -> bool {
+        let started = Instant::now();
         let source = match shown {
             Shown::Kept => &pictures.kept,
             Shown::Generated(i) => &pictures.generated[i],
@@ -1695,15 +1756,9 @@ impl Presenting {
         }
         if ran {
             self.retire(Box::new(pictures));
+            self.last_show = Some(started);
         }
         ran
-    }
-
-    fn present(&self) {
-        let _zone = larp_tracy::zone!("frame generation: swap chain Present");
-        // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-        crate::host::presented(unsafe { self.swap_chain.Present(0, crate::host::present_flags()) });
-        PRESENTED.fetch_add(1, Relaxed);
     }
 
     /// The title's next frame is here: of what still waits, the generated
@@ -1725,6 +1780,9 @@ impl Presenting {
     }
 
     fn discard_waiting(&mut self) {
+        // Called with PRESENTING held. Finish any copy already handed to DXGI
+        // before fallback, resize, or replacement uses the swap chain.
+        drop(held(&SHOWING));
         self.anchor = None;
         self.last_show = None;
         DROPPED.fetch_add(self.waiting.len() as u64, Relaxed);
@@ -2256,6 +2314,7 @@ fn switch(
         if let Some(mut p) = presenting.take() {
             // The last frame's own picture before the caller presents this
             // one; then nothing of ours runs when all of it is released.
+            drop(held(&SHOWING));
             p.catch_up(host);
             p.wait();
             p.land();
@@ -2640,8 +2699,12 @@ pub(crate) fn present(
         // The title's picture is in ours: shown from there, once.
         p.anew = true;
         p.earlier = None;
-        if paced { p.discard_waiting(); }
-        p.show(host, Shown::Kept, pictures);
+        if paced {
+            p.discard_waiting();
+            show_paced(presenting, host, Shown::Kept, pictures);
+        } else {
+            p.show(host, Shown::Kept, pictures);
+        }
         return true;
     }
     p.failures = 0;
@@ -2758,7 +2821,12 @@ fn pacer() {
                     {
                         if skipped != 0 { DROPPED.fetch_add(skipped, Relaxed); }
                         let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
-                        p.show(host, shown.phase, shown.pictures);
+                        if running() == Some(Generator::Dlss) && generated_each() == 3 {
+                            show_paced(presenting, host, shown.phase, shown.pictures);
+                            presenting = held(&PRESENTING);
+                        } else {
+                            p.show(host, shown.phase, shown.pictures);
+                        }
                     }
                     presenting
                 }

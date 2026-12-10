@@ -2182,7 +2182,7 @@ fn queue_shown(
         }
         p.proxy_rect = Some(rect);
         drop(presenting);
-        present_on(&chain);
+        present_on(&chain, 0);
         return true;
     }
     let step = p.interval / (each + 1);
@@ -2285,11 +2285,13 @@ fn shown_pacing() {
 
 /// Presents a picture of ours on `swap_chain`, under [`SHOWING`] and not
 /// under [`PRESENTING`].
-fn present_on(swap_chain: &IDXGISwapChain3) {
+fn present_on(swap_chain: &IDXGISwapChain3, sync_interval: u32) {
     let _zone = larp_tracy::zone!("frame generation: swap chain Present");
+    // DXGI only accepts ALLOW_TEARING at sync interval zero.
+    let flags = if sync_interval == 0 { crate::host::present_flags() } else { Default::default() };
     let started = Instant::now();
     // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-    crate::host::presented(unsafe { swap_chain.Present(0, crate::host::present_flags()) });
+    crate::host::presented(unsafe { swap_chain.Present(sync_interval, flags) });
     note_wait(0, started.elapsed());
     PRESENTED.fetch_add(1, Relaxed);
     shown_pacing();
@@ -2314,9 +2316,10 @@ fn pacer() {
                     drop(presenting);
                     let showing = held(&SHOWING);
                     let mut presenting = held(&PRESENTING);
-                    let chain = presenting.as_mut().and_then(|p| {
+                    let display = presenting.as_mut().and_then(|p| {
                         let now = Instant::now();
-                        let sample = if running() == Some(Generator::Dlss) && generated_each() == 3 {
+                        let paced = running() == Some(Generator::Dlss) && generated_each() == 3;
+                        let sample = if paced {
                             let (sample, skipped) = take_due(&mut p.waiting, now)?;
                             if skipped != 0 { DROPPED.fetch_add(skipped, Relaxed); }
                             sample
@@ -2326,10 +2329,11 @@ fn pacer() {
                         };
                         let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
                         p.show(host, sample.phase, sample.pictures, None)
+                            .map(|chain| (chain, u32::from(paced)))
                     });
                     drop(presenting);
-                    if let Some(chain) = chain {
-                        present_on(&chain);
+                    if let Some((chain, sync_interval)) = display {
+                        present_on(&chain, sync_interval);
                     }
                     drop(showing);
                     held(&PRESENTING)

@@ -1290,7 +1290,12 @@ fn keep_originals<T>(waiting: &mut VecDeque<Sample<T>>, now: Instant) -> usize {
     before - waiting.len()
 }
 
-/// Schedule a four-picture DLSS batch behind the previous original. Allow its
+/// The active count has already been limited to what the backend supports.
+fn uses_dlss_queue(generator: Option<Generator>, generated: u32) -> bool {
+    generator == Some(Generator::Dlss) && generated != 0
+}
+
+/// Schedule a DLSS batch behind the previous original. Allow its
 /// remaining interpolations to use their existing deadlines for up to one more
 /// slot. Under sustained overload, keep the originals in order and shed stale
 /// interpolations. The pool bounds the number of outstanding originals.
@@ -1344,6 +1349,18 @@ mod handoff_tests {
     use super::*;
 
     #[test]
+    fn paced_queue_follows_the_active_dlss_count() {
+        assert!(!uses_dlss_queue(Some(Generator::Dlss), 0));
+        assert!(!uses_dlss_queue(None, 0));
+        for each in 1..=MOST_GENERATED {
+            assert!(uses_dlss_queue(Some(Generator::Dlss), each));
+            for other in [Generator::Fsr, Generator::Ditto, Generator::Mvfg] {
+                assert!(!uses_dlss_queue(Some(other), each));
+            }
+        }
+    }
+
+    #[test]
     fn early_title_arrival_preserves_a_displayable_interpolation_and_spaces_the_batches() {
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
@@ -1370,24 +1387,29 @@ mod handoff_tests {
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
         let step = Duration::from_millis(7);
-        let mut q = VecDeque::new();
-        for (i, phase) in [Shown::Generated(0), Shown::Generated(1), Shown::Generated(2), Shown::Kept]
-            .into_iter().enumerate()
-        {
-            q.push_back(Sample::new(at(10 + 7 * i as u64), 1, phase, &Arc::new(1)));
+        for each in 1..=MOST_GENERATED {
+            let mut q = VecDeque::new();
+            let enqueue = |q: &mut VecDeque<_>, first, frame| {
+                let pictures = Arc::new(frame);
+                for k in 0..each {
+                    q.push_back(Sample::new(first + step * k, frame, Shown::Generated(k as usize), &pictures));
+                }
+                q.push_back(Sample::new(first + step * each, frame, Shown::Kept, &pictures));
+            };
+            enqueue(&mut q, at(10), 1);
+            let (first, skipped) = dlss_handoff(&mut q, at(10), None, step);
+            assert_eq!((first, skipped), (at(24), (each - 1) as usize));
+            enqueue(&mut q, first, 2);
+            let (first, skipped) = dlss_handoff(&mut q, at(13), Some(at(10)), step);
+            assert_eq!((first, skipped), (at(31), (each + 1) as usize));
+            for (ms, frame) in [(17, 1), (24, 2)] {
+                let (sample, skipped) = take_due(&mut q, at(ms)).unwrap();
+                assert_eq!((sample.frame, *sample.pictures, sample.phase, skipped), (frame, frame, Shown::Kept, 0));
+            }
+            assert!(q.is_empty());
+            assert_eq!(dlss_handoff(&mut q, at(26), Some(at(24)), step), (at(31), 0));
+            assert_eq!(dlss_handoff(&mut q, at(50), Some(at(24)), step), (at(50), 0));
         }
-        let (first, skipped) = dlss_handoff(&mut q, at(10), None, step);
-        assert_eq!((first, skipped), (at(24), 2));
-        q.push_back(Sample::new(first, 2, Shown::Generated(0), &Arc::new(2)));
-        q.push_back(Sample::new(first + step * 3, 2, Shown::Kept, &Arc::new(2)));
-        let (first, skipped) = dlss_handoff(&mut q, at(13), Some(at(10)), step);
-        assert_eq!((first, skipped), (at(31), 2));
-        for (ms, frame) in [(17, 1), (24, 2)] {
-            let (sample, skipped) = take_due(&mut q, at(ms)).unwrap();
-            assert_eq!((sample.frame, sample.phase, skipped), (frame, Shown::Kept, 0));
-        }
-        assert_eq!(dlss_handoff(&mut q, at(26), Some(at(24)), step), (at(31), 0));
-        assert_eq!(dlss_handoff(&mut q, at(50), Some(at(24)), step), (at(50), 0));
     }
 
     #[test]
@@ -1491,7 +1513,7 @@ struct Presenting {
     sent: u64,
     lists: Vec<OwnList>,
     pictures: Option<Arc<Pictures>>,
-    // At most three title frames own picture sets during a 4x handoff.
+    // At most three title frames own picture sets during a DLSS handoff.
     spare: [Option<Arc<Pictures>>; 2],
     // When the pacer started submitting the most recent picture.
     last_show: Option<Instant>,
@@ -2327,7 +2349,7 @@ fn switch(
     }
     match presenting {
         Some(p) => {
-            if current == 3 && running() == Some(Generator::Dlss) {
+            if uses_dlss_queue(running(), current) {
                 p.discard_waiting();
                 p.spare = [None, None];
             }
@@ -2395,7 +2417,7 @@ pub(crate) fn present(
     }
     let generator = target.0;
     let Some(p) = presenting.as_mut() else { return false };
-    let paced = generator == Generator::Dlss && each == 3;
+    let paced = uses_dlss_queue(Some(generator), each);
     if p.swap_chain != *swap_chain || p.window != (window, format) {
         if paced { p.discard_waiting(); }
         p.swap_chain = swap_chain.clone();
@@ -2792,7 +2814,7 @@ fn pacer() {
             if made || took >= most {
                 p.anchor = None;
                 let shift = took.min(most);
-                let shift = if running() == Some(Generator::Dlss) && generated_each() == 3 {
+                let shift = if uses_dlss_queue(running(), each) {
                     (since + shift).saturating_duration_since(p.waiting[0].at)
                 } else {
                     shift
@@ -2821,7 +2843,7 @@ fn pacer() {
                     {
                         if skipped != 0 { DROPPED.fetch_add(skipped, Relaxed); }
                         let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
-                        if running() == Some(Generator::Dlss) && generated_each() == 3 {
+                        if uses_dlss_queue(running(), generated_each()) {
                             show_paced(presenting, host, shown.phase, shown.pictures);
                             presenting = held(&PRESENTING);
                         } else {
@@ -3301,7 +3323,7 @@ mod streamline_camera_tests {
 
 #[cfg(test)]
 mod pacing_tests {
-    use super::{Duration, anchor_wait_cap, clamp_step};
+    use super::{Duration, MOST_GENERATED, anchor_wait_cap, clamp_step};
 
     #[test]
     fn clamp_step_bounds_low_fps_and_spikes() {
@@ -3321,7 +3343,7 @@ mod pacing_tests {
             Duration::from_micros(66_667),
             Duration::from_millis(160),
         ] {
-            for each in 1..=3 {
+            for each in 1..=MOST_GENERATED {
                 let step = interval / (each + 1);
                 let cap = anchor_wait_cap(interval, each);
                 let kept_at = step * each + cap;
